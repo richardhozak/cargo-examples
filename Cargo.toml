@@ -21,7 +21,7 @@ keywords = [
 
 [dependencies]
 anyhow = "1.0.97"
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "color"] }
 tap = "1.0.1"
 xshell = "0.2.7"
 cargo_toml = "0.22.1"
