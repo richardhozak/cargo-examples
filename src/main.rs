@@ -5,6 +5,13 @@ use std::{
     str::FromStr,
 };
 
+#[derive(Debug, Clone)]
+struct ExampleResult {
+    name: String,
+    success: bool,
+    error_message: Option<String>,
+}
+
 use anyhow::{Context, anyhow};
 use cargo_toml::Manifest;
 use clap::Parser;
@@ -12,7 +19,7 @@ use tap::Tap;
 use xshell::{Shell, cmd};
 
 #[derive(Parser)] // requires `derive` feature
-#[clap(name = "cargo")]
+#[clap(name = "cargo", color = clap::ColorChoice::Always)]
 #[clap(bin_name = "cargo")]
 enum Cargo {
     Examples(Examples),
@@ -20,7 +27,7 @@ enum Cargo {
 
 /// Cargo subcommand to run all examples for any locally cloned crate
 #[derive(Parser)]
-#[clap(version, about, long_about = None, args_conflicts_with_subcommands = true)]
+#[clap(version, about, long_about = None, args_conflicts_with_subcommands = true, color = clap::ColorChoice::Always)]
 struct Examples {
     /// Path to Cargo.toml
     #[clap(long, value_parser, value_name = "FILE")]
@@ -62,6 +69,14 @@ struct Examples {
     )]
     features: Vec<String>,
 
+    /// Continue running remaining examples even if some fail
+    #[clap(long)]
+    continue_on_error: bool,
+
+    /// Show summary of example execution results at the end
+    #[clap(long)]
+    summary: bool,
+
     /// Pass these arguments along to cargo when running
     #[clap(raw = true)]
     cargo_args: Option<String>,
@@ -90,6 +105,7 @@ impl Example {
 fn main() -> anyhow::Result<()> {
     let Cargo::Examples(cli) = Cargo::parse();
     let sh = Shell::new()?;
+    let mut results = Vec::new();
 
     let manifest_path = cli
         .manifest_path
@@ -151,6 +167,7 @@ fn main() -> anyhow::Result<()> {
         .tap_mut(|examples| examples.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()))); // sort the files, so output and execution is deterministic when using `from`
 
     // Examples can also exist in an arbitrary path defined in an [[example]] block in the project's manifest
+    // Only add them if we haven't already discovered them from the filesystem
 
     let manifest = Manifest::from_path(manifest_path.clone())?;
     for name in manifest
@@ -158,7 +175,11 @@ fn main() -> anyhow::Result<()> {
         .iter()
         .filter_map(|product| product.name.clone())
     {
-        examples.push(Example::Named(name.into()));
+        let example_name = OsString::from(name);
+        // Only add if we don't already have an example with this name
+        if !examples.iter().any(|ex| ex.name() == Some(example_name.as_os_str())) {
+            examples.push(Example::Named(example_name));
+        }
     }
 
     if cli.list {
@@ -166,6 +187,7 @@ fn main() -> anyhow::Result<()> {
         for example in &examples {
             println!("{}", example.name().unwrap().to_string_lossy());
         }
+        return Ok(());
     }
 
     // if `from` is not specified run all examples
@@ -227,11 +249,75 @@ fn main() -> anyhow::Result<()> {
             }
         };
 
-        if let Some(ref args) = cli.cargo_args {
-            command.arg(args).run()?;
+        let example_name = example.name().unwrap().to_string_lossy().to_string();
+        
+        let result = if let Some(ref args) = cli.cargo_args {
+            command.arg(args).run()
         } else {
-            command.run()?;
+            command.run()
+        };
+
+        let example_result = match result {
+            Ok(_) => {
+                ExampleResult {
+                    name: example_name.clone(),
+                    success: true,
+                    error_message: None,
+                }
+            }
+            Err(e) => {
+                let error_msg = format!("{}", e);
+                if cli.continue_on_error {
+                    eprintln!("❌ Example '{}' failed: {}", example_name, error_msg);
+                    ExampleResult {
+                        name: example_name.clone(),
+                        success: false,
+                        error_message: Some(error_msg),
+                    }
+                } else {
+                    return Err(e.into());
+                }
+            }
+        };
+
+        if cli.summary || cli.continue_on_error {
+            results.push(example_result);
         }
+    }
+
+    // Print summary if requested
+    if cli.summary && !results.is_empty() {
+        println!();
+        println!("📊 Example Execution Summary:");
+        println!("{}", "═".repeat(40));
+        
+        let mut success_count = 0;
+        let mut failure_count = 0;
+        
+        for result in &results {
+            if result.success {
+                println!("🟢 {}", result.name);
+                success_count += 1;
+            } else {
+                println!("🔴 {} - {}", result.name, result.error_message.as_deref().unwrap_or("Unknown error"));
+                failure_count += 1;
+            }
+        }
+        
+        println!("{}", "═".repeat(40));
+        println!("🎯 Total: {} | 🟢 Passed: {} | 🔴 Failed: {}", 
+                 success_count + failure_count, success_count, failure_count);
+        
+        if failure_count > 0 {
+            println!("⚠️  Some examples failed. Consider fixing them.");
+        } else {
+            println!("🎉 All examples executed successfully!");
+        }
+    }
+
+    // Exit with error code if any examples failed and we're using continue_on_error
+    if cli.continue_on_error && results.iter().any(|r| !r.success) {
+        std::process::exit(1);
     }
 
     Ok(())
