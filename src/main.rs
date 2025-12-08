@@ -160,9 +160,6 @@ fn main() -> anyhow::Result<()> {
         Vec::new()
     };
 
-    // Sort to ensure deterministic output
-    examples.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()));
-
     // Load named examples from Cargo.toml [[example]] entries
     let manifest = Manifest::from_path(manifest_path.clone())?;
     for name in manifest
@@ -170,8 +167,13 @@ fn main() -> anyhow::Result<()> {
         .iter()
         .filter_map(|product| product.name.clone())
     {
-        examples.push(Example::Named(name.into()));
+        if !examples.iter().any(|e| e.name() == Some(OsStr::new(&name))) {
+            examples.push(Example::Named(name.into()));
+        }
     }
+
+    // Sort to ensure deterministic output
+    examples.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()));
 
     if cli.list {
         for example in &examples {
