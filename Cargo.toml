@@ -20,8 +20,8 @@ keywords = [
 ]
 
 [dependencies]
-anyhow = "1.0.97"
+anyhow = "1.0.100"
 clap = { version = "4.5", features = ["derive"] }
 tap = "1.0.1"
 xshell = "0.2.7"
-cargo_toml = "0.22.1"
+cargo_toml = "0.22.3"
