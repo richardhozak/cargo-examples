@@ -2,7 +2,6 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::PathBuf,
-    str::FromStr,
 };
 
 use anyhow::{Context, anyhow};
@@ -86,20 +85,44 @@ impl Example {
     }
 }
 
+/// Recursively search for Cargo.toml starting from current directory and walking up
+fn find_manifest() -> Option<PathBuf> {
+    let mut path = std::env::current_dir().ok()?;
+    loop {
+        let manifest = path.join("Cargo.toml");
+        if manifest.exists() {
+            return Some(manifest);
+        }
+        if !path.pop() {
+            return None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
     let Cargo::Examples(cli) = Cargo::parse();
     let sh = Shell::new()?;
 
-    let manifest_path = cli
-        .manifest_path
-        .unwrap_or(PathBuf::from_str("Cargo.toml").unwrap());
+    // 1. Find manifest recursively if not provided
+    let manifest_path = match cli.manifest_path {
+        Some(path) => path,
+        None => find_manifest().ok_or_else(|| {
+            anyhow!("Could not find Cargo.toml in this directory or any parent directory")
+        })?,
+    };
 
-    if !manifest_path.is_file() {
+    if !manifest_path.exists() {
         return Err(anyhow!(
             "the manifest-path must be a path to a Cargo.toml file"
         ));
     }
+
+    // 2. Canonicalize path to absolute path.
+    // This fixes the bug where parent of "Cargo.toml" is "" (empty string), which causes
+    // "os error 3" on Windows when trying to change directory to it.
+    let manifest_path = fs::canonicalize(&manifest_path)
+        .context("Failed to resolve absolute path for Cargo.toml")?;
 
     let root_dir = manifest_path
         .parent()
@@ -107,71 +130,59 @@ fn main() -> anyhow::Result<()> {
 
     let examples_dir = root_dir.to_path_buf().tap_mut(|p| p.push("examples"));
 
-    // examples can be:
-    // - <project>/examples/example_foo.rs
-    //   - in this case the example can be called by `cargo run --example example_foo
-    // - <project>/examples/example_bar/main.rs
-    //   - in this case the example can be called by `cargo run --example example_bar
-    // - <project>/examples/example_baz/Cargo.toml
-    //   - this is not really an example but more of a project directory in
-    //     examples directory cargo does not recognize this as an example, but a
-    //     lot of projects use this for more involved examples
-    //   - this can be ran as `cargo run --manifest-path examples/example_baz/Cargo.toml`
+    // 3. Check if examples dir exists before trying to read it
+    let mut examples: Vec<Example> = if examples_dir.exists() && examples_dir.is_dir() {
+        fs::read_dir(examples_dir)?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .filter_map(|path| {
+                if path.is_file() {
+                    // filter out files with .rs extension
+                    if path.extension().is_some_and(|ext| ext == "rs") {
+                        return Some(Example::File(path));
+                    }
+                } else if path.is_dir() {
+                    let example_main_path = path.clone().tap_mut(|p| p.push("main.rs"));
+                    if example_main_path.is_file() {
+                        return Some(Example::MultiFile(example_main_path));
+                    }
 
-    let mut examples: Vec<Example> = fs::read_dir(examples_dir)?
-        .filter_map(std::result::Result::ok) // ignore entries with errors
-        .map(|entry| entry.path())
-        .filter_map(|path| {
-            if path.is_file() {
-                // filter out files with .rs extension
-                if path.extension().is_some_and(|ext| ext == "rs") {
-                    // take the file name without extension
-                    return Some(Example::File(path));
+                    let example_manifest_path = path.clone().tap_mut(|p| p.push("Cargo.toml"));
+                    if example_manifest_path.is_file() {
+                        return Some(Example::SubProject(example_manifest_path));
+                    }
                 }
-            } else if path.is_dir() {
-                // filter out directories without main.rs or Cargo.toml inside them
+                None
+            })
+            .filter(|example| example.name().is_some())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
 
-                let example_main_path = path.clone().tap_mut(|p| p.push("main.rs"));
-                if example_main_path.is_file() {
-                    // return the name of directory
-                    return Some(Example::MultiFile(example_main_path));
-                }
-
-                let example_manifest_path = path.clone().tap_mut(|p| p.push("Cargo.toml"));
-                if example_manifest_path.is_file() {
-                    // return the path to manifest file
-                    return Some(Example::SubProject(example_manifest_path));
-                }
-            }
-
-            None
-        })
-        .filter(|example| example.name().is_some())
-        .collect::<Vec<_>>()
-        .tap_mut(|examples| examples.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()))); // sort the files, so output and execution is deterministic when using `from`
-
-    // Examples can also exist in an arbitrary path defined in an [[example]] block in the project's manifest
-
+    // Load named examples from Cargo.toml [[example]] entries
     let manifest = Manifest::from_path(manifest_path.clone())?;
     for name in manifest
         .example
         .iter()
         .filter_map(|product| product.name.clone())
     {
-        examples.push(Example::Named(name.into()));
+        if !examples.iter().any(|e| e.name() == Some(OsStr::new(&name))) {
+            examples.push(Example::Named(name.into()));
+        }
     }
 
+    // Sort to ensure deterministic output
+    examples.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()));
+
     if cli.list {
-        // print all examples, unfiltered
         for example in &examples {
             println!("{}", example.name().unwrap().to_string_lossy());
         }
     }
 
-    // if `from` is not specified run all examples
     let mut run_examples = cli.from.is_none();
 
-    // if 'features' is specified pass them allong to cargo
     let features = if cli.features.is_empty() {
         String::new()
     } else {
@@ -181,14 +192,12 @@ fn main() -> anyhow::Result<()> {
     };
 
     for example in &examples {
-        if let Some(ref from) = cli.from {
-            // execute only example starting with `from`, if `from` is specified
-            if from == example.name().unwrap() {
-                run_examples = true;
-            }
+        if let Some(ref from) = cli.from
+            && from == example.name().unwrap()
+        {
+            run_examples = true;
         }
 
-        // skip any examples specified in the `skip` arg
         if cli.skip.iter().any(|s| *s == example.name().unwrap()) {
             continue;
         }
@@ -205,6 +214,7 @@ fn main() -> anyhow::Result<()> {
             continue;
         }
 
+        // Change to project root so cargo commands run correctly
         sh.change_dir(root_dir);
 
         let command = match example {
@@ -222,8 +232,8 @@ fn main() -> anyhow::Result<()> {
                     "cargo run --manifest-path {manifest_path} --example {name} {features}"
                 )
             }
-            Example::SubProject(manifest_path) => {
-                cmd!(sh, "cargo run --manifest-path {manifest_path} {features}")
+            Example::SubProject(sub_manifest) => {
+                cmd!(sh, "cargo run --manifest-path {sub_manifest} {features}")
             }
         };
 
