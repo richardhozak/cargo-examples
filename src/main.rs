@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
     let Cargo::Examples(cli) = Cargo::parse();
     let sh = Shell::new()?;
 
-    let manifest_path = cli
+    let mut manifest_path = cli
         .manifest_path
         .unwrap_or(PathBuf::from_str("Cargo.toml").unwrap());
 
@@ -100,6 +100,8 @@ fn main() -> anyhow::Result<()> {
             "the manifest-path must be a path to a Cargo.toml file"
         ));
     }
+
+    manifest_path = manifest_path.canonicalize()?;
 
     let root_dir = manifest_path
         .parent()
